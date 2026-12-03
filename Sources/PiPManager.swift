@@ -16,7 +16,8 @@ struct PiPLayerView: UIViewRepresentable {
 }
 
 /// Kartani har soniya rasmga olib, Picture-in-Picture oynasiga uzatadi.
-/// Shu oyna boshqa ilovalar ustida turadi.
+/// Shu oyna boshqa ilovalar ustida turadi. Hammasi alohida navbatda ishlaydi,
+/// shuning uchun ilova fonda bo'lsa ham yangilanadi.
 final class PiPManager: NSObject, ObservableObject,
                         AVPictureInPictureControllerDelegate,
                         AVPictureInPictureSampleBufferPlaybackDelegate {
@@ -29,10 +30,13 @@ final class PiPManager: NSObject, ObservableObject,
 
     private var pip: AVPictureInPictureController?
     private var possibleObserver: AnyCancellable?
-    private var frameTimer: Timer?
+    private var frameSource: DispatchSourceTimer?
+    private let frameQueue = DispatchQueue(label: "ahet.pip.frames", qos: .userInitiated)
     private var silentPlayer: AVAudioPlayer?
     private weak var monitor: CPUMonitor?
+    private var layerRef: AVSampleBufferDisplayLayer?
     private var prepared = false
+    private var pipRunning = false
 
     // MARK: Tayyorlash
 
@@ -46,15 +50,11 @@ final class PiPManager: NSObject, ObservableObject,
             return
         }
 
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            lastError = "Audio sessiya: \(error.localizedDescription)"
-        }
+        configureAudioSession()
 
         let layer = hostView.displayLayer
         layer.videoGravity = .resizeAspect
+        layerRef = layer
 
         var timebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
@@ -78,9 +78,35 @@ final class PiPManager: NSObject, ObservableObject,
             .receive(on: DispatchQueue.main)
             .sink { [weak self] value in self?.isPossible = value }
 
-        Task { @MainActor [weak self] in self?.pushFrame() }
-        frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.pushFrame() }
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw),
+                  type == .ended else { return }
+            self?.ensureAudio()
+        }
+
+        // Kadrlar alohida navbatda, asosiy oqimga bog'liq emas
+        let s = DispatchSource.makeTimerSource(queue: frameQueue)
+        s.schedule(deadline: .now(), repeating: 1.0)
+        s.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.pushFrame()
+            if self.pipRunning {
+                DispatchQueue.main.async { self.ensureAudio() }
+            }
+        }
+        frameSource = s
+        s.resume()
+    }
+
+    private func configureAudioSession() {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            lastError = "Audio sessiya: \(error.localizedDescription)"
         }
     }
 
@@ -91,13 +117,16 @@ final class PiPManager: NSObject, ObservableObject,
         if pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
         } else {
-            startSilentAudio()
-            Task { @MainActor [weak self] in self?.pushFrame() }
+            pipRunning = true
+            ensureAudio()
+            frameQueue.async { [weak self] in self?.pushFrame() }
             pip.startPictureInPicture()
         }
     }
 
-    private func startSilentAudio() {
+    /// Ilova fonda tirik turishi uchun jim ovoz doim ijro etilib turadi.
+    private func ensureAudio() {
+        try? AVAudioSession.sharedInstance().setActive(true)
         if silentPlayer?.isPlaying == true { return }
         do {
             let player = try AVAudioPlayer(data: PiPManager.silentWav())
@@ -111,25 +140,18 @@ final class PiPManager: NSObject, ObservableObject,
         }
     }
 
-    // MARK: Kadr tayyorlash
+    // MARK: Kadr tayyorlash (har qanday oqimda ishlaydi)
 
-    @MainActor
     private func pushFrame() {
-        guard let monitor = monitor else { return }
-        let values = monitor.cores.isEmpty ? Array(repeating: 0.0, count: 6) : monitor.cores
-        let content = CoreCard(cores: values, average: monitor.average, compact: true)
-            .frame(width: 380)
-            .padding(8)
-            .background(Color(red: 0.03, green: 0.05, blue: 0.09))
-            .environment(\.colorScheme, .dark)
+        guard let layer = layerRef else { return }
+        let snap = monitor?.snapshot ?? (cores: [], average: 0)
+        let values = snap.cores.isEmpty ? Array(repeating: 0.0, count: 6) : snap.cores
 
-        let renderer = ImageRenderer(content: content)
-        renderer.scale = 2
-        guard let cg = renderer.uiImage?.cgImage,
+        let image = CardRenderer.image(cores: values, average: snap.average)
+        guard let cg = image.cgImage,
               let buffer = makePixelBuffer(cg),
               let sample = makeSampleBuffer(buffer) else { return }
 
-        let layer = hostView.displayLayer
         if layer.status == .failed { layer.flush() }
         layer.enqueue(sample)
     }
@@ -188,22 +210,24 @@ final class PiPManager: NSObject, ObservableObject,
         return sb
     }
 
-    /// 1 soniyalik jim WAV: iOS ilovani fonda tirik tutishi uchun.
+    /// 1 soniyalik deyarli jim WAV (amplituda ±1): iOS uni "ijro bo'layapti" deb hisoblaydi.
     private static func silentWav() -> Data {
         let sampleRate = 8000
-        let samples = sampleRate
+        let count = sampleRate
         var d = Data()
         func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
         func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
         d.append("RIFF".data(using: .ascii)!)
-        u32(UInt32(36 + samples * 2))
+        u32(UInt32(36 + count * 2))
         d.append("WAVE".data(using: .ascii)!)
         d.append("fmt ".data(using: .ascii)!)
         u32(16); u16(1); u16(1)
         u32(UInt32(sampleRate)); u32(UInt32(sampleRate * 2)); u16(2); u16(16)
         d.append("data".data(using: .ascii)!)
-        u32(UInt32(samples * 2))
-        d.append(Data(count: samples * 2))
+        u32(UInt32(count * 2))
+        var samples = [Int16](repeating: 0, count: count)
+        for i in 0..<count { samples[i] = (i % 2 == 0) ? 1 : -1 }
+        samples.withUnsafeBufferPointer { d.append(Data(buffer: $0)) }
         return d
     }
 
@@ -232,10 +256,16 @@ final class PiPManager: NSObject, ObservableObject,
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        DispatchQueue.main.async { self.isActive = false }
+        pipRunning = false
+        DispatchQueue.main.async {
+            self.isActive = false
+            self.silentPlayer?.stop()
+            self.silentPlayer = nil
+        }
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        pipRunning = false
         DispatchQueue.main.async { self.lastError = "PiP ochilmadi: \(error.localizedDescription)" }
     }
 

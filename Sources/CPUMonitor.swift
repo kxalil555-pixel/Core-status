@@ -4,6 +4,7 @@ import Darwin
 
 /// Har bir protsessor yadrosining yuklamasini (0...100) o'qiydi.
 /// Mach `host_processor_info` — ochiq API, jailbreak kerak emas.
+/// O'qish alohida navbatda ishlaydi, shuning uchun ilova fonda bo'lsa ham to'xtamaydi.
 final class CPUMonitor: ObservableObject {
 
     @Published private(set) var cores: [Double] = []
@@ -17,23 +18,33 @@ final class CPUMonitor: ObservableObject {
     }
 
     private var previous: [Ticks] = []
-    private var timer: Timer?
+    private let queue = DispatchQueue(label: "ahet.cpu.monitor", qos: .utility)
+    private var source: DispatchSourceTimer?
+
+    private let lock = NSLock()
+    private var snap: (cores: [Double], average: Double) = ([], 0)
+
+    /// Har qanday oqimdan xavfsiz o'qiladigan oxirgi qiymatlar.
+    var snapshot: (cores: [Double], average: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        return snap
+    }
 
     func start() {
-        stop()
-        sample()
-        // Birinchi yuklama tezroq ko'rinishi uchun qisqa kutish, so'ng har soniya
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.sample()
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.sample()
-        }
+        guard source == nil else { return }
+        let s = DispatchSource.makeTimerSource(queue: queue)
+        s.schedule(deadline: .now(), repeating: 1.0)
+        s.setEventHandler { [weak self] in self?.sample() }
+        source = s
+        s.resume()
+        // Birinchi yuklama tezroq ko'rinishi uchun qisqa kutishdan keyin qo'shimcha o'lchov
+        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.sample() }
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        source?.cancel()
+        source = nil
     }
 
     private func readTicks() -> [Ticks]? {
@@ -79,9 +90,17 @@ final class CPUMonitor: ObservableObject {
             let total = u + s + n + idle
             values.append(total > 0 ? min(100, max(0, (u + s + n) / total * 100)) : 0)
         }
-        cores = values
-        average = values.reduce(0, +) / Double(values.count)
+        let avg = values.reduce(0, +) / Double(values.count)
+
+        lock.lock()
+        snap = (values, avg)
+        lock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.cores = values
+            self?.average = avg
+        }
     }
 
-    deinit { stop() }
+    deinit { source?.cancel() }
 }
